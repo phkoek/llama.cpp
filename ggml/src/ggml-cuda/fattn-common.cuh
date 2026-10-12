@@ -65,7 +65,8 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_indexed_bias bias);
+        const fattn_indexed_bias bias,
+        float      * __restrict__ lse); // optional per-row log-sum-exp of the attention logits (MMA kernel only)
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1059,6 +1060,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse,
         const int ne01, const int ne02,
         const int ne12, const int nblocks_stream_k,
         const int gqa_ratio,
@@ -1134,6 +1136,9 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
 
     // Write back final result:
     *dst = fattn_normalize(dst_val, rowsum);
+    if (lse && tid == 0) {
+        lse[(sequence*ne01 + jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1143,6 +1148,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_general(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse,
         const int ne01, const int ne02,
         const int gqa_ratio,
         const int total_work,
@@ -1245,6 +1251,9 @@ static __global__ void flash_attn_stream_k_fixup_general(
 
     // Write back final result:
     *dst = fattn_normalize(dst_val, rowsum);
+    if (lse && tid == 0) {
+        lse[(sequence*ne01 + jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+    }
 }
 
 template<int D> // D == head size
@@ -1582,6 +1591,9 @@ void launch_fattn(
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
 
+    float * lse = nullptr;
+    memcpy(&lse, KQV->op_params + GGML_FA_PARAM_LSE, sizeof(lse));
+
     memcpy(&scale,         (const float *) KQV->op_params + 0, sizeof(float));
     memcpy(&max_bias,      (const float *) KQV->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -1625,7 +1637,8 @@ void launch_fattn(
                            has_bias ? (const int32_t *) bias_indices->data : nullptr,
                            has_bias ? bias_table->ne[0] : 0,
                            has_bias ? bias_indices->ne[0] : 0,
-                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
+                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0},
+        lse
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -1644,7 +1657,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                (float *) KQV->data, dst_tmp_meta.ptr, lse,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
                  gqa_ratio, bpt, fd0, fd1, fd2);
         } else if (ntiles_dst % blocks_num.x != 0) {
@@ -1661,7 +1674,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                (float *) KQV->data, dst_tmp_meta.ptr, lse,
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
