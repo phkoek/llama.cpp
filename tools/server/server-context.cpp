@@ -2766,6 +2766,7 @@ private:
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
     static constexpr uint32_t SLOT_CKPT_VERSION = 1;
+    static constexpr uint32_t SLOT_CKPT_VERSION_LEGACY_DRAFT = 2;
 
     static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
         if (!ifs.read((char *) dst, size)) {
@@ -2851,10 +2852,21 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
             return 0;
         }
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
-            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) ||
+            (version != SLOT_CKPT_VERSION && version != SLOT_CKPT_VERSION_LEGACY_DRAFT) ||
+            !ckpt_read(ifs, &count, sizeof(count), n_read)) {
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
+        }
+        if (version == SLOT_CKPT_VERSION_LEGACY_DRAFT) {
+            // The separate draft appendix already holds this state.
+            uint64_t n = 0;
+            if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read ||
+                !ifs.seekg((std::streamoff) n, std::ios::cur)) {
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            n_read += (size_t) n;
         }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
