@@ -1430,6 +1430,12 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+static inline bool ggml_cuda_tensors_data_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 && b0 && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
 // mmvq quantizes its activations (src1) to q8_1 whatever the weight type: the matrix-vector products that follow on
 // the same activations (sibling projections such as q/k/v or gate/up) read that copy instead of quantizing again.
 // The copy is valid until a node writes over the activations; the graph evaluation invalidates it then, and at the

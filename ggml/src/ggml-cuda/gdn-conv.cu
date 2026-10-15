@@ -4,12 +4,6 @@
 #include <algorithm>
 #include <cstdlib>
 
-static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    const char * a0 = (const char *) a->data;
-    const char * b0 = (const char *) b->data;
-    return a0 && b0 && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
-}
-
 struct gdn_conv_match {
     int                 conv_idx = -1;
     const ggml_tensor * x        = nullptr; // [C, T] F32 contiguous, the root of the transposed view
@@ -202,17 +196,17 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, gdn_conv_match & m
     // it is x itself (the in-place kernel) or disjoint from x, the state and the concat, and no node between the
     // concat and the conv reads or writes it.
     const bool in_place = su->data == x->data && ggml_nbytes(su) == ggml_nbytes(x);
-    if ((ggml_cuda_tensors_overlap(su, x) && !in_place) || ggml_cuda_tensors_overlap(su, st) ||
-            ggml_cuda_tensors_overlap(su, cc) || ggml_cuda_tensors_overlap(su, w)) {
+    if ((ggml_cuda_tensors_data_overlap(su, x) && !in_place) || ggml_cuda_tensors_data_overlap(su, st) ||
+            ggml_cuda_tensors_data_overlap(su, cc) || ggml_cuda_tensors_data_overlap(su, w)) {
         return false;
     }
     for (int n = i + 1; n < conv; ++n) {
         const ggml_tensor * t = cgraph->nodes[n];
-        if (t->view_src == nullptr && ggml_cuda_tensors_overlap(su, t)) {
+        if (t->view_src == nullptr && ggml_cuda_tensors_data_overlap(su, t)) {
             return false;
         }
         for (int s2 = 0; s2 < GGML_MAX_SRC && t->src[s2]; ++s2) {
-            if (ggml_cuda_tensors_overlap(su, t->src[s2])) {
+            if (ggml_cuda_tensors_data_overlap(su, t->src[s2])) {
                 return false;
             }
         }
@@ -267,7 +261,7 @@ static int gdn_snap_check(const ggml_cgraph * cgraph, int i, gdn_conv_match & m,
         return -1;
     }
     const ggml_tensor * cc = m.concat;
-    if (ggml_cuda_tensors_overlap(cc, m.x) || ggml_cuda_tensors_overlap(cc, m.state)) {
+    if (ggml_cuda_tensors_data_overlap(cc, m.x) || ggml_cuda_tensors_data_overlap(cc, m.state)) {
         return -1;
     }
     const ggml_tensor * copies[GDN_SNAP_MAX];
@@ -288,13 +282,13 @@ static int gdn_snap_check(const ggml_cgraph * cgraph, int i, gdn_conv_match & m,
             break;
         }
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != 3 * m.C ||
-                ggml_cuda_tensors_overlap(t, m.x) || ggml_cuda_tensors_overlap(t, m.state) ||
-                ggml_cuda_tensors_overlap(t, cc)) {
+                ggml_cuda_tensors_data_overlap(t, m.x) || ggml_cuda_tensors_data_overlap(t, m.state) ||
+                ggml_cuda_tensors_data_overlap(t, cc)) {
             break;
         }
         bool disjoint = true;
         for (int k = 0; k < s.n; ++k) {
-            disjoint = disjoint && !ggml_cuda_tensors_overlap(t, copies[k]);
+            disjoint = disjoint && !ggml_cuda_tensors_data_overlap(t, copies[k]);
         }
         if (!disjoint) {
             break;
