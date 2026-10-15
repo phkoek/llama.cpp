@@ -616,22 +616,10 @@ static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, fl
     const float scale = rsqrtf(mean + eps);
 
     const auto out = [&](const int col, const float x, const float wc) {
-        const float v = scale * x * wc;
+        const float v = ggml_cuda_fmul_rn(scale * x, wc);
         dr[col] = v;
         if constexpr (quantize) {
-            float amax = fabsf(v);
-
-            amax = warp_reduce_max<QK8_1>(amax);
-
-            const float  d = amax / 127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-            const int sum = warp_reduce_sum<QK8_1, true>((int) q);
-
-            const int64_t i = row*ncols + col;
-            yq[i / QK8_1].qs[i % QK8_1] = q;
-            if (i % QK8_1 == 0) {
-                yq[i / QK8_1].ds = make_half2(d, d * sum);
-            }
+            quantize_q8_1_lane(v, yq, row*ncols + col);
         }
     };
 
