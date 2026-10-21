@@ -5663,6 +5663,7 @@ void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * table,
         struct ggml_tensor * indices) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(!table || !a->src[GGML_FA_SRC_PAGES]);
     a->src[6] = table;
     a->src[7] = indices;
     ggml_set_op_params_i32(a, 5, table != NULL);
@@ -5681,6 +5682,7 @@ void ggml_flash_attn_ext_set_pages(
     GGML_ASSERT(table >= 0 && table < pages->ne[1]);
     GGML_ASSERT(page_size > 0);
     GGML_ASSERT((ring_k == NULL) == (ring_v == NULL));
+    GGML_ASSERT(!a->src[5] && !ggml_flash_attn_ext_has_indexed_bias(a));
 
     const struct ggml_tensor * k    = a->src[1];
     const struct ggml_tensor * v    = a->src[2];
@@ -5689,7 +5691,7 @@ void ggml_flash_attn_ext_set_pages(
     GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
     GGML_ASSERT(k->ne[1] % page_size == 0 && v->ne[1] == k->ne[1]);
     if (mask) {
-        GGML_ASSERT(mask->ne[0] == pages->ne[0]*page_size);
+        GGML_ASSERT(mask->ne[0] <= pages->ne[0]*page_size);
     }
     if (ring_k) {
         GGML_ASSERT(ring_k->type == k->type && ring_k->ne[0] == k->ne[0] && ring_k->ne[2] == k->ne[2]);

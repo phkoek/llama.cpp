@@ -1,6 +1,8 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -173,6 +175,171 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 2048, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        constexpr uint32_t n_past = 1024;
+        constexpr uint32_t n_query = 3;
+        constexpr uint32_t n_tokens = n_past + n_query;
+        llama_seq_id seq_id = 0;
+        std::vector<llama_token> token(n_tokens, 1);
+        std::vector<llama_pos> pos(n_tokens);
+        std::vector<int32_t> n_seq_id(n_tokens, 1);
+        std::vector<llama_seq_id *> seq_ids(n_tokens, &seq_id);
+        std::iota(pos.begin(), pos.end(), 0);
+
+        llama_ubatch ubatch = {};
+        ubatch.n_tokens = n_tokens;
+        ubatch.n_seq_tokens = n_tokens;
+        ubatch.n_seqs = ubatch.n_seqs_unq = 1;
+        ubatch.n_pos = 1;
+        ubatch.token = token.data();
+        ubatch.pos = pos.data();
+        ubatch.n_seq_id = n_seq_id.data();
+        ubatch.seq_id = seq_ids.data();
+        ubatch.seq_id_unq = &seq_id;
+
+        const auto sinfo = kv.find_slot(ubatch, false);
+        GGML_ASSERT(!sinfo.empty());
+        kv.apply_ubatch(sinfo, ubatch);
+        ubatch.n_tokens = ubatch.n_seq_tokens = n_query;
+        ubatch.token += n_past;
+        ubatch.pos += n_past;
+        ubatch.n_seq_id += n_past;
+        ubatch.seq_id += n_past;
+
+        const uint32_t n_kv = kv.get_n_kv(sinfo);
+        const uint32_t n_cols = kv.get_n_kv_mask(n_kv, &sinfo, ubatch, true, true);
+        const char * compact_env = std::getenv("LLAMA_KQ_MASK_COMPACT");
+        const bool compact_enabled = compact_env == nullptr || std::atoi(compact_env) != 0;
+        bool compact_available = true;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            compact_available &= ggml_backend_dev_type(ggml_backend_dev_get(i)) != GGML_BACKEND_DEVICE_TYPE_ACCEL;
+        }
+        GGML_ASSERT(n_kv == 1280 && n_cols == (compact_enabled && compact_available ? 512 : n_kv));
+        GGML_ASSERT(kv.get_n_kv_mask(n_kv, &sinfo, ubatch, false, true) == n_kv);
+        GGML_ASSERT(kv.get_n_kv_mask(n_kv, &sinfo, ubatch, true, false) == n_kv);
+
+        {
+            ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            GGML_ASSERT(cpu);
+            model->devices.push_back({ true, ggml_backend_meta_device(&cpu, 1, nullptr, nullptr) });
+            llama_kv_cache meta_kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 2048, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(meta_kv.get_n_kv_mask(n_kv, nullptr, ubatch, true, true) == n_kv);
+            model->devices.clear();
+        }
+
+        ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead() + 16*ggml_tensor_overhead(), nullptr, true }));
+        llm_attn_mask full;
+        full.n_kv = n_kv;
+        full.raw = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, n_query, 1, 1);
+        llm_attn_mask compact;
+        compact.n_kv = n_kv;
+        compact.raw = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_cols, n_query, 1, 1);
+
+        constexpr int64_t head_size = 32;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, head_size, n_query, 1, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, head_size, n_kv, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, head_size, n_kv, 1, 1);
+        ggml_tensor * out_full = ggml_flash_attn_ext(ctx.get(), q, k, v, full.raw, 1.0f, 0.0f, 0.0f);
+        ggml_tensor * out_compact = ggml_flash_attn_ext(ctx.get(), q, k, v, compact.raw, 1.0f, 0.0f, 0.0f);
+        ggml_cgraph * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out_full);
+        ggml_build_forward_expand(graph, out_compact);
+
+        ggml_backend_ptr backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        GGML_ASSERT(backend);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        GGML_ASSERT(buffer);
+        kv.set_input_attn_mask(full, &ubatch, true);
+        kv.set_input_attn_mask(compact, &ubatch, true);
+
+        const auto * full_data = static_cast<const ggml_fp16_t *>(full.raw->data);
+        const auto * compact_data = static_cast<const ggml_fp16_t *>(compact.raw->data);
+        for (uint32_t i = 0; i < n_query; ++i) {
+            for (uint32_t j = 0; j < n_kv - n_cols; ++j) {
+                GGML_ASSERT(full_data[i*n_kv + j] == ggml_fp32_to_fp16(0.0f));
+            }
+            for (uint32_t j = 0; j < n_cols; ++j) {
+                GGML_ASSERT(full_data[i*n_kv + n_kv - n_cols + j] == compact_data[i*n_cols + j]);
+            }
+        }
+
+        std::vector<float> q_data(head_size*n_query);
+        std::vector<ggml_fp16_t> kv_data(head_size*n_kv);
+        for (size_t i = 0; i < q_data.size(); ++i) {
+            q_data[i] = std::sin(float(i));
+        }
+        for (size_t i = 0; i < kv_data.size(); ++i) {
+            kv_data[i] = ggml_fp32_to_fp16(std::cos(float(i)));
+        }
+        ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k, kv_data.data(), 0, ggml_nbytes(k));
+        ggml_backend_tensor_set(v, kv_data.data(), 0, ggml_nbytes(v));
+        GGML_ASSERT(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
+        std::vector<float> a(head_size*n_query), b(head_size*n_query);
+        ggml_backend_tensor_get(out_full, a.data(), 0, ggml_nbytes(out_full));
+        ggml_backend_tensor_get(out_compact, b.data(), 0, ggml_nbytes(out_compact));
+        for (size_t i = 0; i < a.size(); ++i) {
+            GGML_ASSERT(std::isfinite(a[i]) && std::abs(a[i] - b[i]) < 1e-6f);
+        }
+
+        GGML_ASSERT(kv.seq_rm(seq_id, 0, 1));
+        GGML_ASSERT(kv.get_n_kv_mask(n_kv, &sinfo, ubatch, true, true) == n_kv);
+
+        llama_seq_id other_seq = 1;
+        std::vector<llama_token> other_token(384, 1);
+        std::vector<llama_pos> other_pos(384);
+        std::vector<int32_t> other_n_seq_id(384, 1);
+        std::vector<llama_seq_id *> other_seq_ids(384, &other_seq);
+        std::iota(other_pos.begin(), other_pos.end(), 0);
+        llama_ubatch other = {};
+        other.n_tokens = other.n_seq_tokens = other_token.size();
+        other.n_seqs = other.n_seqs_unq = 1;
+        other.n_pos = 1;
+        other.token = other_token.data();
+        other.pos = other_pos.data();
+        other.n_seq_id = other_n_seq_id.data();
+        other.seq_id = other_seq_ids.data();
+        other.seq_id_unq = &other_seq;
+        const auto other_sinfo = kv.find_slot(other, false);
+        GGML_ASSERT(!other_sinfo.empty());
+        kv.apply_ubatch(other_sinfo, other);
+
+        const uint32_t n_all = kv.get_n_kv(other_sinfo);
+        const uint32_t n_rows = kv.get_n_kv_rows(ubatch);
+        GGML_ASSERT(n_rows < n_all);
+        ggml_context_ptr rows_ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+        llm_attn_mask full_rows;
+        full_rows.n_kv = n_all;
+        full_rows.block_uniform = true;
+        full_rows.raw = ggml_new_tensor_4d(rows_ctx.get(), GGML_TYPE_F16, n_all, n_query, 1, 1);
+        llm_attn_mask listed;
+        listed.n_kv = n_all;
+        listed.block_uniform = true;
+        listed.raw = ggml_new_tensor_4d(rows_ctx.get(), GGML_TYPE_F16, n_rows, n_query, 1, 1);
+        listed.rows = ggml_new_tensor_2d(rows_ctx.get(), GGML_TYPE_I32, n_rows, 1);
+        ggml_backend_buffer_ptr rows_buffer(ggml_backend_alloc_ctx_tensors(rows_ctx.get(), backend.get()));
+        GGML_ASSERT(rows_buffer);
+        kv.set_input_attn_mask(full_rows, &ubatch, true);
+        kv.set_input_attn_mask(listed, &ubatch, true);
+        const auto * indexes = static_cast<const int32_t *>(listed.rows->data);
+        const auto * full_rows_data = static_cast<const ggml_fp16_t *>(full_rows.raw->data);
+        const auto * listed_data = static_cast<const ggml_fp16_t *>(listed.raw->data);
+        for (uint32_t i = 0; i < n_query; ++i) {
+            for (uint32_t j = 0; j < n_rows; ++j) {
+                const ggml_fp16_t expected = indexes[j] < 0
+                    ? ggml_fp32_to_fp16(-INFINITY)
+                    : full_rows_data[i*n_all + indexes[j]];
+                GGML_ASSERT(listed_data[i*n_rows + j] == expected);
+            }
+        }
     }
 
     llama_backend_free();

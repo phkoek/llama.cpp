@@ -214,6 +214,12 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // The KQ mask columns for a ubatch: when every cell before the last ones is visible to all of its tokens (one
+    // sequence in the cache, its cells dense, the ubatch at its top positions), the mask covers only the last columns
+    // (see ggml_flash_attn_ext); otherwise n_kv. sinfo == nullptr: graph reservation (the compact width when allowed).
+    uint32_t get_n_kv_mask(uint32_t n_kv, const slot_info * sinfo, const llama_ubatch & ubatch, bool causal_attn,
+            bool flash_attn) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -383,6 +389,9 @@ private:
     // KV streaming, null if disabled
     std::unique_ptr<llama_kv_stream> stream;
 
+    // the cache's devices take KQ masks of the last columns (get_n_kv_mask); LLAMA_KQ_MASK_COMPACT=0 turns them off
+    bool kq_mask_compact = false;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -460,6 +469,9 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    // the KQ mask columns for the ubatch (llama_kv_cache::get_n_kv_mask)
+    uint32_t get_n_kv_mask(const llama_ubatch & ubatch, bool causal_attn, bool flash_attn) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -546,4 +558,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // a full-cache context (graph reservation)
+    bool full = false;
 };

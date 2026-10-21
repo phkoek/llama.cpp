@@ -762,7 +762,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
-        cparams.fused_kv_rows = cparams.flash_attn;
+        cparams.fused_kv_rows = cparams.flash_attn && !(memory && memory->get_kv_stream());
+        if (memory && memory->get_kv_stream()) {
+            LLAMA_LOG_INFO("%s: kv_rows disabled for KV streaming\n", func);
+        }
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
     }

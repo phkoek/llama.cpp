@@ -2432,9 +2432,9 @@ bool common_prompt_batch_decode(
 
 // a checkpoint holds hundreds of MiB, and filling a fresh allocation is dominated by faulting in its 4 KiB pages (about
 // 3 GB/s): allocate without touching the memory, ask for transparent huge pages, then size it
-static void checkpoint_buf_resize(std::vector<uint8_t> & buf, size_t size) {
+static void checkpoint_buf_resize(common_state_data & buf, size_t size) {
     if (size > buf.capacity()) {
-        std::vector<uint8_t>().swap(buf); // the old contents are overwritten anyway, do not copy them
+        common_state_data().swap(buf); // the old contents are overwritten anyway, do not copy them
         buf.reserve(size);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         const uintptr_t page  = (uintptr_t) sysconf(_SC_PAGESIZE);

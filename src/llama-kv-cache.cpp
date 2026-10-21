@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -316,6 +317,35 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
         ctxs_bufts.push_back(buft);
+    }
+
+    // all backends that can schedule attention must support compact KQ masks
+    {
+        const char * env = getenv("LLAMA_KQ_MASK_COMPACT");
+        kq_mask_compact = !ctxs_bufts.empty() && (env == nullptr || atoi(env) != 0);
+        const auto supports_compact_mask = [](ggml_backend_dev_t dev) {
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            const char * name = reg ? ggml_backend_reg_name(reg) : "";
+            return strcmp(name, "CPU") == 0 || strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0;
+        };
+        for (ggml_backend_buffer_type_t buft : ctxs_bufts) {
+            kq_mask_compact &= buft == ggml_backend_cpu_buffer_type() ||
+                supports_compact_mask(ggml_backend_buft_get_device(buft));
+        }
+        for (const auto & device : model.devices) {
+            kq_mask_compact &= supports_compact_mask(device.dev);
+        }
+        if (other) {
+            for (const auto & device : other->model.devices) {
+                kq_mask_compact &= supports_compact_mask(device.dev);
+            }
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                kq_mask_compact &= supports_compact_mask(dev);
+            }
+        }
     }
 
     if (n_slots > 0) {
@@ -1469,6 +1499,47 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
+uint32_t llama_kv_cache::get_n_kv_mask(uint32_t n_kv, const slot_info * sinfo, const llama_ubatch & ubatch,
+        bool causal_attn, bool flash_attn) const {
+    // the batch's cells lie in the last n_tokens + n_pad_cur - 1 cells of n_kv (get_n_kv pads the used cells)
+    const uint32_t n_pad_cur = 256;
+    const uint32_t n_cols    = std::min<uint32_t>(n_kv, GGML_PAD(ubatch.n_tokens + n_pad_cur - 1, 256));
+    if (!kq_mask_compact || !flash_attn || !causal_attn || n_cols >= n_kv || swa_type != LLAMA_SWA_TYPE_NONE ||
+            hparams.use_alibi || get_n_stream() != 1) {
+        return n_kv;
+    }
+    if (!sinfo) {
+        return n_cols;
+    }
+    const uint32_t col0 = n_kv - n_cols;
+
+    // one sequence: every token of the ubatch in it alone
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    llama_pos p_min = INT32_MAX;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id) {
+            return n_kv;
+        }
+        p_min = std::min(p_min, ubatch.pos[i]);
+    }
+
+    // the cells before col0 are used, all carry the sequence, and hold positions below the ubatch's: every cell of the
+    // sequence at p_min or later is at col0 or later (below every token's position, the M-RoPE rule for equal positions
+    // does not apply either)
+    const auto & cells = v_cells[sinfo->strm[0]];
+    const auto & sp    = cells.seq_pos_get(seq_id);
+    if (cells.used_max_p1() != cells.get_used() || cells.get_used() < col0 || sp.size() != cells.get_used()) {
+        return n_kv;
+    }
+    for (auto it = sp.lower_bound({ p_min, 0 }); it != sp.end(); ++it) {
+        if (it->second < col0) {
+            return n_kv;
+        }
+    }
+
+    return n_cols;
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -2004,6 +2075,7 @@ struct args_set_input_attn_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+    int64_t col0;
 
     // cell of each mask column per stream, nullptr if the columns are the cells
     const int32_t * rows;
@@ -2026,6 +2098,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
     const int64_t n_tps    = args.n_tps;
+    const int64_t col0     = args.col0;
+    const int64_t n_cols   = n_kv - col0;
 
     const int32_t * rows_all = args.rows;
 
@@ -2071,7 +2145,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
-            const uint64_t idst = n_kv*i;
+            const uint64_t idst = n_cols*i;
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -2087,9 +2161,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
-                    const uint64_t idst_prev = n_kv*srct;
+                    const uint64_t idst_prev = n_cols*srct;
 
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+                    std::copy(data + idst_prev, data + idst_prev + n_cols, data + idst);
 
                     prev = true;
                 } else {
@@ -2100,7 +2174,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
             }
 
-            for (uint32_t jj = 0; jj < n_kv; ++jj) {
+            for (uint32_t jj = 0; jj < n_cols; ++jj) {
                 // column of the mask
                 uint32_t c = jj;
 
@@ -2116,7 +2190,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 // cell of the column, negative for padding
-                const int32_t j = rows ? rows[c] : (int32_t) c;
+                const int32_t j = rows ? rows[c] : (int32_t) (c + col0);
 
                 if (j < 0 || cells.is_empty(j)) {
                     goto skip;
@@ -2223,7 +2297,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
         GGML_ASSERT(n_stream == 1);
-
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
@@ -2240,13 +2313,14 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
+        const int64_t n_kv     = rows || attn_mask.n_kv == 0 ? dst->ne[0] : attn_mask.n_kv;
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+        GGML_ASSERT(dst->ne[0] <= n_kv);
 
         if (rows) {
-            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+            GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == n_stream);
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);
@@ -2275,6 +2349,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
+            /*.col0             =*/ n_kv - dst->ne[0],
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
@@ -3439,6 +3514,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    full = true;
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3520,6 +3596,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_mask(const llama_ubatch & ubatch, bool causal_attn, bool flash_attn) const {
+    return kv->get_n_kv_mask(n_kv, full ? nullptr : &sinfos[i_cur], ubatch, causal_attn, flash_attn);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
