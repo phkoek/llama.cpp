@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
+#include "gated-delta-net-mma.cuh"
 #include "gated_delta_net.cuh"
 #include "gdn-conv.cuh"
 #include "inkling2.cuh"
@@ -587,7 +588,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
 }
 
 static int ggml_cuda_gdn_state_rows_plan(
-        const ggml_cgraph * cgraph, int gdn_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
+        const ggml_cgraph * cgraph, int gdn_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy, int device) {
     const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
     if (gdn->op != GGML_OP_GATED_DELTA_NET || !(gdn->flags & GGML_TENSOR_FLAG_COMPUTE) || gdn->src[6] != nullptr) {
         return -1;
@@ -602,7 +603,8 @@ static int ggml_cuda_gdn_state_rows_plan(
     const int64_t n_seqs   = v->ne[3];
     const int64_t D        = S_v * S_v * v->ne[1];
     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
-    if (n_seqs != 1 || (g->ne[0] == 1 && K < n_tokens && S_v == 128 && q->ne[0] == 128)) {
+    if (n_seqs != 1 || (!ggml_cuda_gdn_mma_reads_state_rows(device) &&
+            g->ne[0] == 1 && K < n_tokens && S_v == 128 && q->ne[0] == 128)) {
         return -1;
     }
 
@@ -2270,7 +2272,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         for (int j = i + 2; j < cgraph->n_nodes && j <= i + 512; ++j) {
             if (cgraph->nodes[j]->op == GGML_OP_GATED_DELTA_NET) {
                 ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-                if (ggml_cuda_gdn_state_rows_plan(cgraph, j, fused_state_cpy) == i) {
+                if (ggml_cuda_gdn_state_rows_plan(cgraph, j, fused_state_cpy, cuda_ctx->device) == i) {
                     return 1;
                 }
             }
@@ -2283,7 +2285,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
             if (cuda_ctx->stream_context().concurrent_events.empty()) {
-                ggml_cuda_gdn_state_rows_plan(cgraph, i, fused_state_cpy);
+                ggml_cuda_gdn_state_rows_plan(cgraph, i, fused_state_cpy, cuda_ctx->device);
             }
 #ifdef GGML_CUDA_DEBUG
             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",

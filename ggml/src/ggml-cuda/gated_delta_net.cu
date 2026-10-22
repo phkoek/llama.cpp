@@ -351,6 +351,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 
     const int64_t S_v = v->ne[0];
     const int64_t H   = v->ne[1];
+    GGML_ASSERT(q->ne[3] > 0);
     return {
         (const float *) q->data,
         (const float *) k->data,
@@ -375,7 +376,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) == 1 && v->ne[2] > 1 && S_v == 128 && q->ne[0] == 128,
     };
 }
 
@@ -499,10 +500,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, state_ids, state_row_stride, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
-    if (!src_pend && !state_ids) {
+    void * scratch = nullptr;
+    if (ggml_cuda_gdn_mma_scratch_size(ctx.device, ggml_cuda_gdn_mma_args_from_tensor(dst)) > 0) {
+        scratch = (char *) dst->data + GGML_PAD(ggml_nbytes(dst), 256);
+    }
+
+    if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-        args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+        args.state            = s_d;
+        args.state_out        = state_d;
+        args.state_ids        = state_ids;
+        args.state_row_stride = state_row_stride;
+        if (ggml_cuda_gdn_mma_launch(scratch, ctx.device, args, stream)) {
             return;
         }
     } else if (src_pend && !state_ids && !rep.keep && rep.st[0] == nullptr) {
@@ -515,7 +524,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+            const bool launched = ggml_cuda_gdn_mma_launch(scratch, ctx.device, args, stream);
+            GGML_ASSERT(launched);
             return;
         }
     }
@@ -540,6 +550,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
 #undef GDN_LAUNCH
 #undef GDN_LAUNCH_N
+}
+
+size_t ggml_cuda_gated_delta_net_get_alloc_size(int device, const ggml_tensor * dst) {
+    const size_t scratch = ggml_cuda_gdn_mma_scratch_size(device, ggml_cuda_gdn_mma_args_from_tensor(dst));
+    const size_t bytes = ggml_nbytes(dst);
+    if (scratch == 0) {
+        return bytes;
+    }
+    GGML_ASSERT(bytes <= SIZE_MAX - 255);
+    const size_t padded = GGML_PAD(bytes, 256);
+    GGML_ASSERT(scratch <= SIZE_MAX - padded);
+    return padded + scratch;
 }
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
