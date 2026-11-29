@@ -1,6 +1,6 @@
 # llama.cpp (Adaptive KV Streaming & RDNA 4 ROCm Optimizations)
 
-This fork adds **Adaptive KV Streaming** and **RDNA 4 (gfx1201) / ROCm optimizations** to `llama.cpp`. It allows consumer GPUs with 16 GB VRAM (such as the AMD Radeon RX 9070 XT) to execute models like **Qwen3.8-27B** (`IQ4_XS` model weights, `Q8_0` K / `Q4_0` V cache) across their full **262,144-token context window** without running out of memory, delivering **100+ t/s** decode and **1,600+ t/s** prefill.
+This fork adds **Adaptive KV Streaming** and **RDNA 4 (gfx1201) / ROCm optimizations** to `llama.cpp`. It is designed to run models such as **Qwen3.8-27B** (`IQ4_XS` model weights, `Q8_0` K / `Q4_0` V cache) with long contexts on GPUs with 16 GB VRAM, such as the AMD Radeon RX 9070 XT. See the historical benchmarks below.
 
 ---
 
@@ -9,8 +9,8 @@ This fork adds **Adaptive KV Streaming** and **RDNA 4 (gfx1201) / ROCm optimizat
 - **Adaptive KV Streaming**:
   - Automatically pages and streams the KV cache between host RAM and GPU VRAM.
   - Active VRAM residency is fixed and bounded within dedicated prefill and decode working sets.
-  - Dedicated asynchronous copy engine streams KV pages via PCIe SDMA alongside compute streams.
-  - Enables full 262,144-token context depth on a single 16 GB GPU with 100% recall and zero allocation crashes.
+  - On Linux, a dedicated asynchronous copy engine streams KV pages via PCIe SDMA alongside compute streams. Windows uses a non-blocking HIP copy stream instead.
+  - Reduces VRAM requirements for long contexts by streaming KV pages.
 - **RDNA 4 (gfx1201) and ROCm Kernel Optimizations**:
   - Prefill attention kernel for the chunked paged prefill that reads the `Q8_0` K / `Q4_0` V cache directly.
   - Decode attention kernel for `Q8_0` K / `Q4_0` V with aligned LDS reads for K fragments and compact V scales.
@@ -27,8 +27,6 @@ This fork adds **Adaptive KV Streaming** and **RDNA 4 (gfx1201) / ROCm optimizat
   - Multi-Token Prediction (MTP) drafts sampled at request temperature and verified by rejection sampling, preserving
     the model's output distribution.
   - Opportunistic n-gram drafts (`ngram-mod`) stacked with MTP: up to 32-token bursts when the output repeats context.
-  - ReplaySSM: delta-net layers roll drafts back from recorded updates instead of state snapshots (smaller recurrent
-    buffer, n-gram drafts roll back in place); the memory it frees goes to the KV decode budget.
 - **Prefill memory**: the KQ mask covers only the cells that are not fully visible (compact mask).
 - **HIP Runtime and Graph Tuning**:
   - Tuned for ROCm 7.2.3 and HIP graphs with single-queue async mode to prevent launch bubbles.
@@ -47,7 +45,17 @@ The configurations and benchmarks in this repository use **Qwen3.8-27B** (ASCII-
 - **GPU**: AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4) or compatible ROCm GPU with >= 16 GB VRAM.
 - **Host Bus**: PCIe 5.0 x16 recommended for optimal streaming throughput at > 80k context (PCIe 4.0 supported).
 - **Host RAM**: >= 32 GB RAM (~7.4 GB host memory allocated for 262,144 context; dual-channel DDR5 recommended).
-- **ROCm Toolchain**: ROCm 7.2.3 or later on Linux.
+- **ROCm Toolchain**: ROCm 7.2.3 or later on Linux, or the ROCm SDK installed by the Windows build script.
+
+### Windows
+
+Install Visual Studio Build Tools with the C++ workload, CMake, Ninja, and `uv`. From the repository root, run:
+
+```powershell
+.\scripts\build-rocm-windows.ps1
+```
+
+The script installs ROCm SDK wheels into `.venv-rocm` if needed and builds `llama-server.exe` and `llama-bench.exe` in `build-rocm\bin`. The default GPU target is `gfx1201`; use `-Gpu` to select another target.
 
 ### NixOS
 
@@ -75,6 +83,8 @@ cmake -B build-rocm -G Ninja \
 cmake --build build-rocm --config Release -j$(nproc)
 ```
 
+The following Linux server configuration uses the historical benchmark settings. Adjust the memory budgets for your model and hardware.
+
 ```bash
 # Launch server
 export ROCR_VISIBLE_DEVICES=0
@@ -91,7 +101,6 @@ export DEBUG_HIP_FORCE_GRAPH_QUEUES=1
   --kv-resident-mib 450 \
   --kv-resident-mib-decode 2420 \
   --spec-type draft-mtp,ngram-mod \
-  --spec-rs-replay \
   --spec-draft-n-max 4 \
   --spec-ngram-mod-n-max 32 \
   --spec-ngram-mod-n-min 12 \
@@ -103,11 +112,13 @@ export DEBUG_HIP_FORCE_GRAPH_QUEUES=1
 
 ---
 
-## Benchmark
+## Historical Benchmark
+
+These results were measured on Linux using llama.cpp v0.7.0 as base.
 
 - **Hardware**: AMD Radeon RX 9070 XT (`gfx1201`), 300 W power limit, PCIe 5.0 x16, ROCm 7.2.3.
 - **Fork Build**: Commit `3ef1275ca` (`feature/adaptive-kv-stream-rocm`).
-- **Upstream Build**: Commit `a37cc4610` (`upstream/master`, the fork's base), configured with the fork's flags.
+- **Upstream Build**: Commit `a37cc4610` (`upstream/master`, the fork's base at the time), configured with the fork's flags.
 - **Workload**: An agent-style edit turn as a chat request. The context is the SQLite amalgamation (`sqlite3.c`) cut
   to each ladder depth, followed by `sqlite3GetInt32()`; the request asks for a NULL guard as a minimal old/new edit
   and a short explanation. Reasoning effort low; temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; each turn ends at
