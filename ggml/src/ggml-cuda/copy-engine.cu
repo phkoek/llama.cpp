@@ -6,6 +6,11 @@
 #include <vector>
 
 #if defined(GGML_USE_HIP)
+#define cudaEventQuery    hipEventQuery
+#define cudaErrorNotReady hipErrorNotReady
+#endif
+
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
@@ -169,7 +174,7 @@ static bool ggml_cuda_copy_engine_done(ggml_backend_copy_engine_t ce, int i) {
     return true;
 }
 
-#endif // defined(GGML_USE_HIP)
+#endif // defined(GGML_USE_HIP) && !defined(_WIN32)
 
 static void * ggml_cuda_copy_engine_alloc_shared(ggml_backend_copy_engine_t ce, size_t size) {
     ggml_cuda_set_device(ce->device);
