@@ -13,7 +13,7 @@ enum norm_rows_mode {
 static __device__ __forceinline__ float norm_rows_xor_tree(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffff, v, offset, 32);
+        v += ggml_cuda_shfl_xor(v, offset, 32);
     }
     return v;
 }
