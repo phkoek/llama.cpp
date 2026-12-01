@@ -4,6 +4,16 @@ int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
 }
 
+int32_t llama_model_inkling2_loop::kv_stream_layer_order(int32_t il) const {
+    if (il < (int32_t) core_end) {
+        return il;
+    }
+    if (il < n_phys) {
+        return il + (int32_t) hparams.n_layer() - n_phys;
+    }
+    return il - n_phys + (int32_t) core_end;
+}
+
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_hparams(ml);
 
@@ -83,9 +93,13 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
 
     // DSpark target features are indexed by layer visit, not by cache slot
     int visit = 0;
+    auto layer_input = [&](int il) {
+        GGML_ASSERT(m.kv_stream_layer_order(il) == visit);
+        res->t_layer_inp[visit++] = cur;
+    };
 
     for (int il = 0; il < start; ++il) {
-        res->t_layer_inp[visit++] = cur;
+        layer_input(il);
         cur = build_layer(il, il, cur, blocks);
     }
 
@@ -104,7 +118,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
-            res->t_layer_inp[visit++] = cur;
+            layer_input(il);
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
@@ -115,7 +129,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     }
 
     for (int il = end; il < m.n_phys; ++il) {
-        res->t_layer_inp[visit++] = cur;
+        layer_input(il);
         cur = build_layer(il, il, cur, blocks);
     }
     GGML_ASSERT(visit == n_layer);

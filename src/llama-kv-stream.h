@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -26,16 +27,12 @@
 // queues each layer's copies once the slot's previous reader has released it, and a publisher thread sets the layer's
 // ready flag when they have landed; the attention waits for the flag and releases the slot (ggml_flash_attn_ext_set_sync).
 //
-// Decode ubatches (up to decode_max_tokens, the paged decode kernel) read resident pages from the pool and streamed pages from the
-// slot through a page table (ggml_flash_attn_ext_set_pages); streamed pages are packed at the start of the slot. So do
-// larger ubatches if the backend's attention takes paged K/V for them (paged_prefill()); otherwise they attend the slot
-// as a contiguous copy of the whole layer for the stock kernels: streamed pages are copied to their logical place by the
-// copy engine, resident pages by the graph.
+// When paged attention is supported, it reads resident pages from the pool and streamed pages from the slot through a
+// page table. Otherwise attention reads a contiguous gather: the copy engine places streamed pages at their logical
+// positions, and the graph copies resident pages into the same slot.
 //
-// Between decode ubatches the host samples and drafts while the copy engine would idle, so after a decode ubatch the
-// copier prefetches the first two layers of the next one: the same streamed pages into the two slots, once their last
-// readers released them. They are published only when the next ubatch streams exactly the same copies (pages move
-// about once per page of tokens); otherwise they are copied again over the prefetched data.
+// With paged attention, the copier prefetches the first two layers after a decode ubatch. They are published only when
+// the next ubatch streams the same copies; otherwise they are copied again over the prefetched data.
 //
 // Debug: LLAMA_KV_STREAM_DEBUG=rotate (when the pool holds the whole context) moves every resident page through host
 // memory into a rotated slot before every ubatch.
@@ -85,11 +82,13 @@ public:
     // n_slots: the initial (prefill) pool; n_slots_decode: the pages the decode budget holds, 0 without one
     // no_alloc: size the buffers only (memory fitting), as the cache does
     llama_kv_stream(const std::vector<layer> & layers, uint32_t n_slots, uint32_t n_slots_decode, uint32_t kv_size,
-            ggml_backend_dev_t dev, bool no_alloc);
+            ggml_backend_dev_t dev, bool no_alloc, bool gather_only);
     ~llama_kv_stream();
 
     // pool pages that fit in `bytes` when each cell takes bytes_per_cell (K and V of every layer)
     static uint32_t slots_for(size_t bytes, size_t bytes_per_cell);
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     ggml_backend_dev_t device() const { return dev; }
 
@@ -97,6 +96,7 @@ public:
     // n_head: query heads, to check whether the backend's attention takes paged K/V for prefill ubatches too
     void set_backend(ggml_backend_t backend, int64_t n_head);
 
+    bool paged_decode() const { return decode_paged; }
 
     // prefill ubatches read the pages through the page table like decode, instead of attending a gather
     bool paged_prefill() const { return prefill_paged; }
@@ -143,7 +143,7 @@ public:
     uint32_t n_ring() const { return slots[0].k ? (uint32_t) (slots[0].k->ne[1]/page_size) : 0; }
 
     // the slots hold the streamed pages packed (paged prefill and decode), so they can be smaller than the context
-    bool ring_packed() const { return prefill_paged && !debug_rotate; }
+    bool ring_packed() const { return decode_paged && prefill_paged && !debug_rotate; }
 
     // bytes of one page in both slots
     size_t ring_page_size() const { return 2*page_size*(row_size(0, false) + row_size(0, true)); }
@@ -178,7 +178,7 @@ private:
         uint32_t tag;
         std::vector<run> copies; // page: host page, slot: page index in the device slot
         ggml_backend_event_t wb = nullptr; // write-backs the copies read, recorded on the compute stream
-        bool small = false;                // a decode ubatch (decode_max_tokens): prefetch the next one
+        bool prefetch = false;
         uint64_t ubatch = 0;               // n_prepared when it was queued
     };
 
@@ -205,6 +205,8 @@ private:
     uint32_t       n_slots;
     const uint32_t kv_size;
     const uint32_t n_pages;
+    const bool     gather_only;
+    const bool     no_alloc;
 
     ggml_backend_dev_t dev;
     ggml_backend_t     backend = nullptr;
@@ -212,6 +214,7 @@ private:
     // host store: per layer, K pages then V pages, in page order
     ggml_backend_buffer_ptr host_buf;
     std::vector<size_t>     host_offs; // [n_layer] start of the layer's K pages
+    size_t                  host_size = 0;
 
     ggml_context_ptr        slots_ctx;
     ggml_backend_buffer_ptr slots_buf;
@@ -255,6 +258,7 @@ private:
     std::atomic<bool>       stop{false};
     std::atomic<uint64_t>   epoch{0};        // bumped by drain: the host store or the slots may change, prefetches are stale
 
+    bool     decode_paged  = true;
     bool     prefill_paged = false;
 
     bool     debug_rotate = false;

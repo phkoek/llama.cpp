@@ -169,12 +169,12 @@ llama_kv_cache::llama_kv_cache(
     uint32_t n_rows         = kv_size;
     uint32_t n_slots        = 0;
     uint32_t n_slots_decode = 0; // the pages the decode budget holds
+    const bool inkling = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
     if (stream_resident_size > 0) {
         if (n_stream != 1 || v_trans || other || reuse || share || swa_type != LLAMA_SWA_TYPE_NONE || is_mla) {
             throw std::runtime_error("KV streaming requires Flash Attention, one sequence (or a unified cache) and a cache "
                                      "with plain attention layers");
         }
-        // the paged decode kernel (ggml-cuda/fattn-paged-decode) is the only fast path for paged K/V
         if (type_k != GGML_TYPE_Q8_0 || type_v != GGML_TYPE_Q4_0) {
             throw std::runtime_error("KV streaming requires a q8_0 K cache and a q4_0 V cache");
         }
@@ -182,11 +182,18 @@ llama_kv_cache::llama_kv_cache(
         size_t bytes_per_cell = 0;
         for (uint32_t il = 0; il < n_layer; il++) {
             if (hparams.has_kv(il) && (!filter || filter(il))) {
-                if (hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256) {
+                if (inkling && (hparams.n_embd_head_k(il) != 128 || hparams.n_embd_head_v(il) != 128 ||
+                        hparams.n_head(il) != 3*hparams.n_head_kv(il))) {
+                    throw std::runtime_error("Inkling KV streaming requires head size 128 and GQA ratio 3");
+                }
+                if (!inkling && (hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256)) {
                     throw std::runtime_error("KV streaming requires a head size of 256");
                 }
                 bytes_per_cell += ggml_row_size(type_k, hparams.n_embd_k_gqa(il)) + ggml_row_size(type_v, hparams.n_embd_v_gqa(il));
             }
+        }
+        if (bytes_per_cell == 0) {
+            throw std::runtime_error("KV streaming requires at least one full-attention layer");
         }
 
         const uint32_t n_pages = (kv_size + llama_kv_stream::page_size - 1)/llama_kv_stream::page_size;
@@ -349,12 +356,24 @@ llama_kv_cache::llama_kv_cache(
     }
 
     if (n_slots > 0) {
-        std::vector<llama_kv_stream::layer> sl;
+        std::vector<const kv_layer *> stream_layers;
         for (const auto & layer : layers) {
-            sl.push_back({ layer.k, layer.v });
+            stream_layers.push_back(&layer);
+        }
+        std::sort(stream_layers.begin(), stream_layers.end(), [&](const kv_layer * a, const kv_layer * b) {
+            return model.kv_stream_layer_order(a->il) < model.kv_stream_layer_order(b->il);
+        });
+
+        std::vector<llama_kv_stream::layer> sl;
+        for (const kv_layer * layer : stream_layers) {
+            map_stream_layer_ids[layer->il] = sl.size();
+            sl.push_back({ layer->k, layer->v });
         }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layers[0].k->buffer));
-        stream = std::make_unique<llama_kv_stream>(sl, n_slots, n_slots_decode, kv_size, dev, no_alloc);
+        if (!dev) {
+            throw std::runtime_error("KV streaming requires the attention cache on an offloaded device");
+        }
+        stream = std::make_unique<llama_kv_stream>(sl, n_slots, n_slots_decode, kv_size, dev, no_alloc, inkling);
     }
 
     {
@@ -812,6 +831,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     if (!stream || stream->has_pool()) {
         ret = ctxs_bufs.memory_breakdown();
+    }
+
+    if (stream && !stream->paged_decode()) {
+        for (const auto & [buft, size] : stream->memory_breakdown()) {
+            ret[buft] += size;
+        }
     }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
@@ -1824,6 +1849,11 @@ bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_
         } else {
             n_slots = 0;
         }
+    } else if (decode && !stream->paged_decode()) {
+        const size_t slot_bytes = (size_t) n_pages*stream->ring_page_size();
+        n_slots = resident_size >= slot_bytes
+            ? std::min(n_pages, llama_kv_stream::slots_for(resident_size - slot_bytes, bytes_per_cell))
+            : 0;
     }
     if (n_slots == stream->n_pool() && (n_ring == 0 ? stream->n_ring() + n_slots >= n_pages : stream->n_ring() == n_ring)) {
         return true;
@@ -1932,24 +1962,26 @@ void llama_kv_cache::set_input_kv_tag(ggml_tensor * dst) const {
 llama_kv_stream_attn llama_kv_cache::get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_kv,
         uint32_t n_tokens, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
+    const int32_t istream = map_stream_layer_ids.at(il);
 
     llama_kv_stream_attn res;
 
-    ggml_tensor * sk = stream->slot_k(ikv);
-    ggml_tensor * sv = stream->slot_v(ikv);
+    ggml_tensor * sk = stream->slot_k(istream);
+    ggml_tensor * sv = stream->slot_v(istream);
 
     // pages that stream are copied into the layer's device slot, beside the graph
     if (stream->synced()) {
-        res.ready    = stream->ready(ikv);
-        res.consumed = stream->consumed(ikv);
+        res.ready    = stream->ready(istream);
+        res.consumed = stream->consumed(istream);
     }
 
     // the paged decode kernel takes up to decode_max_tokens query tokens (decode and speculative verification), and
     // prefill if it can
-    if (n_tokens <= llama_kv_stream::decode_max_tokens || stream->paged_prefill()) {
+    if ((n_tokens <= llama_kv_stream::decode_max_tokens && stream->paged_decode()) ||
+            (n_tokens > llama_kv_stream::decode_max_tokens && stream->paged_prefill())) {
         res.k = get_k(ctx, il, n_kv, sinfo);
         res.v = get_v(ctx, il, n_kv, sinfo);
-        res.table = ikv;
+        res.table = istream;
         if (n_tokens > llama_kv_stream::decode_max_tokens) {
             res.runs = stream->page_runs();
         }
@@ -2960,7 +2992,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const size_t buf_size = range_size * k_size_row;
             if (stream) {
                 std::vector<uint8_t> buf(buf_size);
-                stream->get_rows(&layer - layers.data(), false, range.first, range.second, buf.data());
+                stream->get_rows(map_stream_layer_ids.at(il), false, range.first, range.second, buf.data());
                 io.write(buf.data(), buf_size);
             } else {
                 io.write_tensor(k, range.first * k_size_row, buf_size);
@@ -2993,7 +3025,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                 const size_t buf_size = range_size * v_size_row;
                 if (stream) {
                     std::vector<uint8_t> buf(buf_size);
-                    stream->get_rows(&layer - layers.data(), true, range.first, range.second, buf.data());
+                    stream->get_rows(map_stream_layer_ids.at(il), true, range.first, range.second, buf.data());
                     io.write(buf.data(), buf_size);
                 } else {
                     io.write_tensor(v, range.first * v_size_row, buf_size);
@@ -3303,7 +3335,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             if (stream) {
                 std::vector<uint8_t> buf((size_t) (r.to - r.from) * k_size_row);
                 io.read(buf.data(), buf.size());
-                stream->set_rows(&layer - layers.data(), false, r.from, r.to, buf.data());
+                stream->set_rows(map_stream_layer_ids.at(il), false, r.from, r.to, buf.data());
             } else {
                 io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
             }
@@ -3343,7 +3375,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 if (stream) {
                     std::vector<uint8_t> buf((size_t) (r.to - r.from) * v_size_row);
                     io.read(buf.data(), buf.size());
-                    stream->set_rows(&layer - layers.data(), true, r.from, r.to, buf.data());
+                    stream->set_rows(map_stream_layer_ids.at(il), true, r.from, r.to, buf.data());
                 } else {
                     io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
                 }

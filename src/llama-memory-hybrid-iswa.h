@@ -39,13 +39,19 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                   size_t   attn_stream_resident_size = 0,
+                   size_t   attn_stream_resident_size_decode = 0);
 
     ~llama_memory_hybrid_iswa() = default;
 
     //
     // llama_memory_i
     //
+
+    llama_kv_stream * get_kv_stream() override;
+    bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) override;
+    bool kv_stream_needs_resize(uint32_t n_tokens) const override;
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,

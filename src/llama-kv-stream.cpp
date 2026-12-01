@@ -16,28 +16,34 @@ static inline void cpu_relax() {
 }
 
 llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_slots, uint32_t n_slots_decode, uint32_t kv_size,
-        ggml_backend_dev_t dev, bool no_alloc) :
-    layers(layers), n_slots(n_slots), kv_size(kv_size), n_pages((kv_size + page_size - 1)/page_size), dev(dev) {
+        ggml_backend_dev_t dev, bool no_alloc, bool gather_only) :
+    layers(layers), n_slots(n_slots), kv_size(kv_size), n_pages((kv_size + page_size - 1)/page_size),
+    gather_only(gather_only), no_alloc(no_alloc), dev(dev) {
     GGML_ASSERT(!layers.empty());
+
+    decode_paged = !gather_only;
 
     for (const auto & l : layers) {
         // the device slots share one row layout
         if (l.k->ne[0] != layers[0].k->ne[0] || l.v->ne[0] != layers[0].v->ne[0]) {
             throw std::runtime_error("KV streaming requires the same K/V width in every layer");
         }
+        if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.k->buffer)) != dev ||
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.v->buffer)) != dev) {
+            throw std::runtime_error("KV streaming requires all attention cache layers on one device");
+        }
     }
 
-    size_t size = 0;
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-        host_offs.push_back(size);
-        size += (size_t) n_pages*page_size*(row_size(ikv, false) + row_size(ikv, true));
+        host_offs.push_back(host_size);
+        host_size += (size_t) n_pages*page_size*(row_size(ikv, false) + row_size(ikv, true));
     }
 
     ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
     if (!buft) {
         buft = ggml_backend_cpu_buffer_type();
     }
-    host_buf.reset(ggml_backend_buft_alloc_buffer(buft, no_alloc ? 0 : size));
+    host_buf.reset(ggml_backend_buft_alloc_buffer(buft, no_alloc ? 0 : host_size));
     if (!host_buf) {
         throw std::runtime_error("failed to allocate the KV stream host store");
     }
@@ -47,9 +53,12 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
 
     // pages stream when a phase's pool cannot hold the context: the prefill pool, or the decode budget, which holds the
     // pool and the slots (at least one ring page)
-    const bool streams = n_slots < n_pages || (n_slots_decode > 0 && n_slots_decode <= n_pages);
+    const bool streams = n_slots < n_pages || (n_slots_decode > 0 && (gather_only || n_slots_decode <= n_pages));
     if (streams) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (gather_only && strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
+            throw std::runtime_error("Inkling KV streaming requires a ROCm backend");
+        }
         auto get_iface = (ggml_backend_copy_engine_get_iface_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_engine");
         if (!get_iface) {
             throw std::runtime_error(format("KV streaming: the resident budgets cannot hold all %u pages, and %s has no "
@@ -80,7 +89,7 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
     }
 
     LLAMA_LOG_INFO("%s: %u of %u pages resident (%u tokens), %10s host store = %8.2f MiB, slots = %8.2f MiB%s\n", __func__,
-            n_slots, n_pages, n_slots*page_size, ggml_backend_buffer_name(host_buf.get()), size/1024.0/1024.0,
+            n_slots, n_pages, n_slots*page_size, ggml_backend_buffer_name(host_buf.get()), host_size/1024.0/1024.0,
             ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0, debug_rotate ? " (debug: rotate)" : "");
     if (n_slots_decode > 0) {
         // the decode budget also holds the slots of the pages that stream, so its pool shrinks as more of them stream
@@ -121,6 +130,21 @@ uint32_t llama_kv_stream::slots_for(size_t bytes, size_t bytes_per_cell) {
     return (uint32_t) std::min<size_t>(bytes/(bytes_per_cell*page_size), UINT32_MAX);
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_stream::memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, size_t> res;
+    res[ggml_backend_buffer_get_type(host_buf.get())] += no_alloc ? host_size : ggml_backend_buffer_get_size(host_buf.get());
+    if (slots_buf) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(slots_buf.get());
+        const size_t size = no_alloc ? ggml_backend_alloc_ctx_tensors_from_buft_size(slots_ctx.get(), buft)
+                                     : ggml_backend_buffer_get_size(slots_buf.get());
+        if (size == 0) {
+            throw std::runtime_error("failed to measure the KV stream device slots");
+        }
+        res[buft] += size;
+    }
+    return res;
+}
+
 void llama_kv_stream::alloc_slots(int64_t rows, bool no_alloc) {
     slots_buf.reset();
     ggml_init_params params = {
@@ -155,6 +179,13 @@ void llama_kv_stream::alloc_slots(int64_t rows, bool no_alloc) {
 
 void llama_kv_stream::set_backend(ggml_backend_t backend, int64_t n_head) {
     this->backend = backend;
+
+    if (gather_only) {
+        decode_paged  = false;
+        prefill_paged = false;
+        LLAMA_LOG_INFO("%s: decode and prefill attend gathers of the pages\n", __func__);
+        return;
+    }
 
     // does the backend's attention take paged K/V for a prefill ubatch too? then prefill needs no gathers
     ggml_init_params params = {
@@ -333,7 +364,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     }
 
     // the attended pages that are not resident stream: packed for the decode kernel, in place for a gather
-    const bool decode = cells.size() <= decode_max_tokens || prefill_paged;
+    const bool paged = cells.size() <= decode_max_tokens ? decode_paged : prefill_paged;
 
     std::fill(page_ring.begin(), page_ring.end(), -1);
     n_streamed = 0;
@@ -347,7 +378,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
             zero_host(p);
         }
         page_ring[p] = n_streamed++;
-        const uint32_t dst = decode ? page_ring[p] : p;
+        const uint32_t dst = paged ? page_ring[p] : p;
         if (!copies.empty() && copies.back().page + copies.back().n == p && copies.back().slot + copies.back().n == dst) {
             copies.back().n++;
         } else {
@@ -356,7 +387,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     }
 
     // packed, the streamed pages must fit the slots (sized in set_backend)
-    GGML_ASSERT(!decode || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
+    GGML_ASSERT(!paged || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
 
     run_list.clear();
     for (uint32_t p = 0; p < n_att; ++p) {
@@ -375,11 +406,16 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     }
 
     GGML_ASSERT(ce && "llama_kv_stream: no copy engine");
+    if (n_jobs == 0) {
+        LLAMA_LOG_INFO("%s: streaming %u of %u attended pages from host memory\n", __func__, n_streamed, n_att);
+    }
 
     tag++;
     {
         std::lock_guard<std::mutex> lock(mtx);
-        jobs.push_back({ tag, std::move(copies), wb_pending, cells.size() <= decode_max_tokens, n_prepared });
+        // A prefetched page can overlap the next gather's resident-page copies.
+        const bool prefetch = cells.size() <= decode_max_tokens && decode_paged && prefill_paged;
+        jobs.push_back({ tag, std::move(copies), wb_pending, prefetch, n_prepared });
         n_jobs++;
     }
     wb_pending = nullptr;
@@ -516,7 +552,7 @@ void llama_kv_stream::copier_main() {
 
         // nothing queued behind a decode ubatch: copy the first layers of the next one while the host works
         bool idle = false;
-        if (j.small) {
+        if (j.prefetch) {
             std::lock_guard<std::mutex> lock(mtx);
             idle = jobs.empty() && !stop;
         }

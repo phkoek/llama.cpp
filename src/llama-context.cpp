@@ -637,10 +637,15 @@ llama_context::llama_context(
         if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
             // paged attention cannot use kv_rows
             cparams.auto_fkvr = false;
+            bool found_backend = false;
             for (auto & backend : backends) {
                 if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
                     kv_stream->set_backend(backend.get(), model.hparams.n_head());
+                    found_backend = true;
                 }
+            }
+            if (!found_backend) {
+                throw std::runtime_error("KV streaming requires an execution backend for its cache device");
             }
             if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
                 LLAMA_LOG_WARN("%s: the decode KV budget (%zu MiB) is smaller than the prefill budget (%zu MiB): decode has "

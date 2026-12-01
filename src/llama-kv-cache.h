@@ -228,7 +228,7 @@ public:
     ggml_tensor * get_v_scale(int32_t il) const;
 
     // KV streaming: what layer il attends (see llama_kv_stream)
-    // ubatches the paged decode kernel takes read the pool through a page table, larger ones a gather of the pages
+    // use paged attention when supported, otherwise gather the pages into a contiguous slot
     llama_kv_stream_attn get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_kv, uint32_t n_tokens,
             const slot_info & sinfo) const;
 
@@ -385,6 +385,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // model layer id -> KV streaming layer id, in attention execution order
+    std::unordered_map<int32_t, int32_t> map_stream_layer_ids;
 
     // KV streaming, null if disabled
     std::unique_ptr<llama_kv_stream> stream;

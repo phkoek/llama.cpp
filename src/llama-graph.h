@@ -588,6 +588,11 @@ public:
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
 
+    ggml_tensor * self_kv_pages = nullptr;
+    ggml_tensor * self_kv_tag   = nullptr;
+    uint64_t      kv_layout     = 0;
+    bool          kv_synced     = false;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 

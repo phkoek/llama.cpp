@@ -34,6 +34,12 @@ This fork adds **Adaptive KV Streaming** and **RDNA 4 (gfx1201) / ROCm optimizat
 
 This work builds on concepts from [RaymondHuang210129/llama.cpp-adaptive-kv-streaming](https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming) and [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts), re-implemented specifically for RDNA 4 hardware targets in ROCm/HIP.
 
+Inkling 2 Mini KV streaming is experimental. It requires ROCm, Flash Attention, a Q8_0 K cache, a Q4_0 V cache, and one sequence or a unified KV cache. Only full-attention layers stream; sliding-window and recurrent state remain resident. Attention gathers pages into two full-context device slots (about 416 MiB at 131,072 tokens), which may be slower than the specialized paged kernels. The prefill resident budget excludes these slots, while a separate decode budget must cover them. Context shifting is not supported while streaming.
+
+Memory fitting measures the initial prefill pool, not a larger decode pool, so size the decode budget for the available device memory. If a DSpark draft shares target tensors, fitting can skip the draft model; check for a "failed to measure the memory of the extra model" warning and leave space for the draft weights and context.
+
+On an RX 9070 XT with WSL ROCm 7.2.3, a streamed Inkling context used concurrently with a second GPU context has stalled. Concurrent WSL operation, including DSpark, is not validated.
+
 ---
 
 ## Setup

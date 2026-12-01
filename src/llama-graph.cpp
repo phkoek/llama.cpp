@@ -735,12 +735,34 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+template<typename T>
+static void build_kv_stream_inputs(T * inp, ggml_context * ctx, const llama_kv_cache_context * mctx) {
+    inp->self_kv_pages = mctx->build_input_kv_pages(ctx);
+    inp->self_kv_tag   = mctx->build_input_kv_tag(ctx);
+    if (const llama_kv_stream * stream = mctx->get_kv_stream()) {
+        inp->kv_layout = stream->layout();
+        inp->kv_synced = stream->synced();
+    }
+}
+
+template<typename T>
+static void set_input_kv_stream(const T * inp, const llama_kv_cache_context * mctx) {
+    if (inp->self_kv_pages && inp->self_kv_pages->buffer) {
+        mctx->set_input_kv_pages(inp->self_kv_pages);
+    }
+    if (inp->self_kv_tag && inp->self_kv_tag->buffer) {
+        mctx->set_input_kv_tag(inp->self_kv_tag);
+    }
+}
+
 // KV streaming: gathers are built for one page layout, and the attention waits only if pages stream
-static bool can_reuse_kv_stream(const llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx) {
+template<typename T>
+static bool can_reuse_kv_stream(const T * inp, const llama_kv_cache_context * mctx) {
     const llama_kv_stream * stream = mctx->get_kv_stream();
     return !stream || (inp->kv_synced == stream->synced() &&
-            (inp->kv_layout == stream->layout() || inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens ||
-             stream->paged_prefill()));
+            (inp->kv_layout == stream->layout() ||
+             (inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens && stream->paged_decode()) ||
+             (inp->self_k_idxs->ne[0] > llama_kv_stream::decode_max_tokens && stream->paged_prefill())));
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -877,6 +899,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    set_input_kv_stream(this, mctx->get_base());
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -905,6 +928,7 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
+    res &= can_reuse_kv_stream(this, mctx->get_base());
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -1399,6 +1423,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
 void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
+    set_input_kv_stream(inp_attn.get(), attn_ctx->get_base());
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
@@ -1451,6 +1476,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     }
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+    res &= can_reuse_kv_stream(inp_attn.get(), attn_ctx->get_base());
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1473,6 +1499,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
+    set_input_kv_stream(inp_attn.get(), attn_ctx->get_base());
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
@@ -1534,6 +1561,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     }
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+    res &= can_reuse_kv_stream(inp_attn.get(), attn_ctx->get_base());
 
     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
@@ -3489,12 +3517,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
 
-    inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
-    inp->self_kv_tag   = mctx_cur->build_input_kv_tag(ctx0);
-    if (const llama_kv_stream * stream = mctx_cur->get_kv_stream()) {
-        inp->kv_layout = stream->layout();
-        inp->kv_synced = stream->synced();
-    }
+    build_kv_stream_inputs(inp.get(), ctx0, mctx_cur);
 
     return inp;
 }
@@ -3523,6 +3546,33 @@ static void build_attn_scale_kv_inputs(
         if (ggml_tensor * scale = mctx->get_v_scale(il)) {
             v = ggml_div(ctx, v, scale);
         }
+    }
+}
+
+static void attach_kv_stream_attn(
+        ggml_cgraph * gf,
+        llm_graph_result * res,
+        ggml_tensor * pages,
+        ggml_tensor * tag,
+        const llama_kv_stream_attn & kv_attn,
+        int il) {
+    const auto & fa = res->get_fused_nodes().back();
+    GGML_ASSERT(fa.op == LLM_FUSED_OP_FLASH_ATTN && fa.il == il);
+    // Attention is already in the graph, so add its new sources explicitly.
+    if (kv_attn.table >= 0) {
+        ggml_flash_attn_ext_set_pages(fa.tensor, pages, kv_attn.table, llama_kv_stream::page_size, kv_attn.ring_k, kv_attn.ring_v);
+        ggml_build_forward_expand(gf, pages);
+        if (kv_attn.runs) {
+            ggml_flash_attn_ext_set_page_runs(fa.tensor, kv_attn.runs);
+        }
+        if (kv_attn.ring_k) {
+            ggml_build_forward_expand(gf, kv_attn.ring_k);
+            ggml_build_forward_expand(gf, kv_attn.ring_v);
+        }
+    }
+    if (kv_attn.ready) {
+        ggml_flash_attn_ext_set_sync(fa.tensor, tag, kv_attn.ready, kv_attn.consumed);
+        ggml_build_forward_expand(gf, tag);
     }
 }
 
@@ -3598,26 +3648,8 @@ ggml_tensor * llm_graph_context::build_attn(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
-    // KV streaming: the attention reads the pool through the layer's page table, and waits for the streamed pages
-    // note: build_attn_mha already expanded the node, so new sources have to be added to the graph explicitly
     if (inp->self_kv_pages) {
-        const auto & fa = res->get_fused_nodes().back();
-        GGML_ASSERT(fa.op == LLM_FUSED_OP_FLASH_ATTN && fa.il == il);
-        if (kv_attn.table >= 0) {
-            ggml_flash_attn_ext_set_pages(fa.tensor, inp->self_kv_pages, kv_attn.table, llama_kv_stream::page_size, kv_attn.ring_k, kv_attn.ring_v);
-            ggml_build_forward_expand(gf, inp->self_kv_pages);
-            if (kv_attn.runs) {
-                ggml_flash_attn_ext_set_page_runs(fa.tensor, kv_attn.runs);
-            }
-            if (kv_attn.ring_k) {
-                ggml_build_forward_expand(gf, kv_attn.ring_k);
-                ggml_build_forward_expand(gf, kv_attn.ring_v);
-            }
-        }
-        if (kv_attn.ready) {
-            ggml_flash_attn_ext_set_sync(fa.tensor, inp->self_kv_tag, kv_attn.ready, kv_attn.consumed);
-            ggml_build_forward_expand(gf, inp->self_kv_tag);
-        }
+        attach_kv_stream_attn(gf, res, inp->self_kv_pages, inp->self_kv_tag, kv_attn, il);
     }
 
     if (inp->self_v_rot[il]) {
@@ -3905,12 +3937,32 @@ static ggml_tensor * build_attn_iswa_impl(
     }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k;
+    ggml_tensor * v;
+    llama_kv_stream_attn kv_attn;
+    const bool streaming = !is_swa && inp->self_kv_pages;
+    if (streaming) {
+        GGML_ASSERT(cparams.flash_attn && !use_kv_cur && !kv_rows && !kq_b);
+        kv_attn = mctx_cur->get_kv_stream_attn(ctx0, gf, il, gctx.n_tokens);
+        k = kv_attn.k;
+        v = kv_attn.v;
+    } else {
+        k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+        v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
+
+    if (streaming) {
+        GGML_ASSERT(kv_attn.table < 0 && "indexed bias needs gathered KV pages");
+        attach_kv_stream_attn(gf, gctx.res, inp->self_kv_pages, inp->self_kv_tag, kv_attn, il);
+        const auto & fa = gctx.res->get_fused_nodes().back();
+        if (!cparams.offload_kqv || !ggml_backend_dev_supports_op(gctx.model.dev_layer(il), fa.tensor)) {
+            throw std::runtime_error("KV streaming requires the layer device to support its attention operation");
+        }
+    }
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
@@ -4182,6 +4234,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    build_kv_stream_inputs(inp.get(), ctx0, mctx_cur->get_base());
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
@@ -4535,6 +4589,8 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
 
+    build_kv_stream_inputs(inp_attn.get(), ctx0, attn_ctx->get_base());
+
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
     return (llm_graph_input_mem_hybrid_iswa *) res->add_input(std::move(inp));
@@ -4571,6 +4627,8 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+
+    build_kv_stream_inputs(inp_attn.get(), ctx0, attn_ctx->get_base());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 

@@ -1,9 +1,11 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-model.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,60 @@ int main() {
     }
 
     llama_backend_init();
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_INKLING2_LOOP, llama_model_default_params()));
+        init_model(*model, 2);
+        auto & hparams = model->hparams;
+        hparams.n_embd_head_k_full = hparams.n_embd_head_v_full = 128;
+        hparams.n_embd_head_k_swa  = hparams.n_embd_head_v_swa  = 128;
+        hparams.n_head_arr.fill(3);
+        hparams.n_head_kv_arr.fill(1);
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.n_swa = 128;
+        hparams.set_swa_pattern(2, true);
+        hparams.n_sconv_channels = 16;
+        hparams.n_shortconv_l_cache = 4;
+        hparams.ssm_d_state = hparams.ssm_d_inner = 1;
+
+        const size_t budget = 2048*(ggml_row_size(GGML_TYPE_Q8_0, 128) + ggml_row_size(GGML_TYPE_Q4_0, 128));
+        llama_memory_hybrid_iswa mem(*model, false, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, false, 2048, 64,
+                GGML_TYPE_F32, GGML_TYPE_F32, 1, 1, 0, false, true,
+                [](int32_t) { return true; }, [](int32_t) { return true; });
+
+        GGML_ASSERT(!mem.get_kv_stream());
+        GGML_ASSERT(!mem.get_mem_attn()->get_swa()->get_kv_stream());
+        GGML_ASSERT(mem.get_mem_recr());
+
+        bool rejected = false;
+        try {
+            llama_kv_cache_iswa invalid(*model, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, false, true,
+                    2048, 1, 64, nullptr, nullptr, nullptr, nullptr, budget, 0);
+        } catch (const std::runtime_error & e) {
+            rejected = std::string(e.what()).find("q8_0 K cache and a q4_0 V cache") != std::string::npos;
+        }
+        GGML_ASSERT(rejected);
+
+        hparams.n_head_arr.fill(2);
+        rejected = false;
+        try {
+            llama_kv_cache_iswa invalid(*model, false, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, false, false, true,
+                    2048, 1, 64, nullptr, nullptr, nullptr, nullptr, budget, 0);
+        } catch (const std::runtime_error & e) {
+            rejected = std::string(e.what()).find("head size 128 and GQA ratio 3") != std::string::npos;
+        }
+        GGML_ASSERT(rejected);
+
+        hparams.n_head_arr.fill(3);
+        rejected = false;
+        try {
+            llama_kv_cache_iswa invalid(*model, false, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, false, false, true,
+                    2048, 1, 64, nullptr, nullptr, nullptr, nullptr, budget, 0);
+        } catch (const std::runtime_error & e) {
+            rejected = std::string(e.what()).find("attention cache on an offloaded device") != std::string::npos;
+        }
+        GGML_ASSERT(rejected);
+    }
 
     {
         std::string errors;

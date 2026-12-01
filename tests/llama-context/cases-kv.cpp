@@ -8,6 +8,8 @@
 #include "common.h"
 
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
+#include "../../src/llama-kv-stream.h"
+#include "../../src/llama-memory.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -844,6 +846,170 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+struct case_inkling_kv_stream : ctx_test {
+    explicit case_inkling_kv_stream(bool resize) : resize(resize) {}
+
+    const bool resize;
+
+    const char * name() const override { return resize ? "inkling_stream_resize" : "inkling_stream"; }
+
+    const char * description() const override {
+        return "compare Inkling Mini logits with streamed full-attention pages, including state restore";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!mr.params.kv_stream) {
+            return "requires --kv-stream";
+        }
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        if (arch != LLM_ARCH_INKLING2_LOOP || llama_model_n_layer(mr.model) != 48 ||
+                llama_model_n_head(mr.model) != 24 || llama_model_n_head_kv(mr.model) != 8) {
+            return "requires the 48-layer Inkling Mini loop model with 24 query heads and 8 KV heads";
+        }
+        return "";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx      = 4096;
+        opts.n_batch    = 2048;
+        opts.n_ubatch   = 256;
+        opts.n_seq_max  = 1;
+        opts.kv_unified = 1;
+        opts.fa         = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        opts.type_k     = GGML_TYPE_Q8_0;
+        opts.type_v     = GGML_TYPE_Q4_0;
+
+        common_params reference = mr.params;
+        reference.kv_stream = false;
+        reference.kv_resident_size = 0;
+        // match scheduler phases to limit unrelated fusion differences in the logits comparison
+        reference.kv_resident_size_decode = resize ? 43*1024*1024 : 0;
+        reference.n_parallel = 1;
+        reference.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+        common_params streamed = reference;
+        streamed.kv_stream = true;
+        streamed.kv_resident_size = 26*1024*1024;
+
+        auto ref = make_ctx(mr.model, reference, opts);
+        auto kv  = make_ctx(mr.model, streamed, opts);
+        CTX_REQUIRE(ref && kv, "failed to create the reference or streamed context");
+        const auto * stream = llama_get_memory(kv.get())->get_kv_stream();
+        CTX_REQUIRE(stream && stream->n_pool() == 8 && stream->n_ring() == 16, "unexpected prefill pool or gather slot size");
+
+        const auto ref_memory = llama_get_memory(ref.get())->memory_breakdown();
+        const auto kv_memory  = llama_get_memory(kv.get())->memory_breakdown();
+        const auto bytes_for = [](const auto & memory, ggml_backend_buffer_type_t buft) {
+            const auto it = memory.find(buft);
+            return it == memory.end() ? size_t(0) : it->second;
+        };
+        const auto device_buft = ggml_backend_dev_buffer_type(stream->device());
+        auto host_buft = ggml_backend_dev_host_buffer_type(stream->device());
+        if (!host_buft) {
+            host_buft = ggml_backend_cpu_buffer_type();
+        }
+        const size_t page_layer = llama_kv_stream::page_size*(ggml_row_size(GGML_TYPE_Q8_0, 128*8) +
+                ggml_row_size(GGML_TYPE_Q4_0, 128*8));
+        const size_t pool_saved = page_layer*8*(16 - 8);
+        const size_t slots_size = 2*page_layer*stream->n_ring();
+        const size_t host_size  = page_layer*8*16;
+        CTX_REQUIRE(bytes_for(ref_memory, device_buft) >= pool_saved &&
+                bytes_for(kv_memory, device_buft) == bytes_for(ref_memory, device_buft) - pool_saved + slots_size +
+                    (host_buft == device_buft ? host_size : 0),
+                "device memory breakdown does not include the gather slots");
+        CTX_REQUIRE(host_buft == device_buft || bytes_for(kv_memory, host_buft) == bytes_for(ref_memory, host_buft) + host_size,
+                "host memory breakdown does not include the page store");
+
+        llama_model_params mparams = common_model_params_to_llama(streamed);
+        mparams.no_alloc  = true;
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model_ptr sized_model(llama_model_load_from_file(streamed.model.path.c_str(), mparams));
+        CTX_REQUIRE(sized_model, "failed to load the model for memory fitting");
+        auto sized = make_ctx(sized_model.get(), streamed, opts);
+        CTX_REQUIRE(sized, "failed to create the context for memory fitting");
+        const auto sized_memory = llama_get_memory(sized.get())->memory_breakdown();
+        CTX_REQUIRE(bytes_for(sized_memory, device_buft) == bytes_for(kv_memory, device_buft) &&
+                bytes_for(sized_memory, host_buft) == bytes_for(kv_memory, host_buft),
+                "simulated streaming memory differs from the allocated buffers");
+        sized.reset();
+        sized_model.reset();
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const auto compare = [&](llama_pos begin, llama_pos count, bool all_outputs) {
+            const auto decode = [&](llama_context * ctx) {
+                common_batch batch(ctx);
+                for (llama_pos i = 0; i < count; ++i) {
+                    batch.add(gen_token(n_vocab, 0, begin + i), begin + i, 0, all_outputs || i + 1 == count);
+                }
+                return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            };
+            if (!decode(ref.get())) {
+                return false;
+            }
+            llama_synchronize(ref.get());
+            if (!decode(kv.get())) {
+                return false;
+            }
+            const int n_outputs = all_outputs ? count : 1;
+            for (int i = 0; i < n_outputs; ++i) {
+                const int index = all_outputs ? i : -1;
+                const float * a = llama_get_logits_ith(ref.get(), index);
+                const float * b = llama_get_logits_ith(kv.get(), index);
+                if (!a || !b) {
+                    return false;
+                }
+                const logits_diff diff = compare_logits(a, b, n_vocab);
+                TLOG_TRC("position %d: nmse %.8g, max %.8g\n",
+                        begin + (all_outputs ? i : count - 1), diff.nmse(), diff.diff_max);
+                if (diff.nmse() > NMSE_THRESHOLD) {
+                    TLOG_ERR("streamed logits differ at position %d: nmse %.8g, max %.8g\n",
+                            begin + (all_outputs ? i : count - 1), diff.nmse(), diff.diff_max);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        constexpr llama_pos n_prompt = 2305;
+        for (llama_pos pos = 0; pos < n_prompt; pos += 256) {
+            CTX_REQUIRE(compare(pos, std::min<llama_pos>(256, n_prompt - pos), false), "prefill logits differ");
+        }
+        CTX_REQUIRE(stream->synced(), "prefill did not stream pages");
+        CTX_REQUIRE(compare(n_prompt, 1, true), "decode logits differ before state restore");
+        CTX_REQUIRE(stream->synced() && stream->n_pool() == (resize ? 9 : 8), "unexpected decode pool or streaming state");
+        CTX_REQUIRE(compare(n_prompt + 1, 1, true), "repeated decode logits differ before state restore");
+
+        std::vector<uint8_t> reference_state;
+        CTX_REQUIRE(get_seq_state(ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, reference_state), "failed to save reference state");
+        CTX_REQUIRE(seq_rm(ref.get(), 0), "failed to remove the reference sequence");
+        CTX_REQUIRE(set_seq_state(ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, reference_state), "failed to restore reference state");
+
+        std::vector<uint8_t> state;
+        CTX_REQUIRE(get_seq_state(kv.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to save streamed state");
+        CTX_REQUIRE(seq_rm(kv.get(), 0), "failed to remove the streamed sequence");
+        CTX_REQUIRE(set_seq_state(kv.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to restore streamed state");
+        std::vector<uint8_t> restored;
+        CTX_REQUIRE(get_seq_state(kv.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, restored) && blobs_equal(state, restored),
+                "streamed state changed during restore");
+
+        llama_pos pos = n_prompt + 2;
+        for (llama_pos count : { 1, 7, 96, 97, 1 }) {
+            CTX_REQUIRE(compare(pos, count, true), "decode logits differ after state restore");
+            CTX_REQUIRE(stream->n_pool() == (resize && count == 1 ? 9 : 8), "unexpected pool size after phase switch");
+            pos += count;
+        }
+        CTX_REQUIRE(seq_rm(ref.get(), 0) && seq_rm(kv.get(), 0), "failed to remove the sequences");
+        CTX_REQUIRE(compare(0, 128, false) && compare(128, 1, true), "logits differ after sequence reuse");
+        CTX_REQUIRE(seq_rm(ref.get(), 0) && seq_rm(kv.get(), 0), "failed to remove the reused sequences");
+        CTX_REQUIRE(compare(0, 1536, false) && compare(1536, 769, false), "multi-ubatch prefill logits differ");
+        CTX_REQUIRE(stream->synced(), "multi-ubatch prefill did not stream pages");
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -861,6 +1027,8 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_inkling_kv_stream>(false));
+    cases.push_back(std::make_unique<case_inkling_kv_stream>(true));
 
     return cases;
 }
